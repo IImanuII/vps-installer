@@ -22,6 +22,10 @@ step_main() {
     "$p-intl" "$p-mbstring" "$p-opcache" "$p-redis" "$p-soap" "$p-zip"
   install -m 644 "$VPS_TEMPLATES/php-90-vps.ini" "/etc/php/$PHP_VERSION/fpm/conf.d/90-vps.ini"
   install -m 644 "$VPS_TEMPLATES/php-90-vps.ini" "/etc/php/$PHP_VERSION/cli/conf.d/90-vps.ini"
+  # Fuso di PHP = quello scelto nella procedura guidata (il passo Sistema lo ha già impostato)
+  if valid_timezone "${TIMEZONE:-}"; then
+    php_tz_write "$PHP_VERSION" "$TIMEZONE"
+  fi
   "php-fpm$PHP_VERSION" -t >>"$VPS_LOG" 2>&1
   systemctl enable "$p-fpm" >>"$VPS_LOG" 2>&1
   systemctl restart "$p-fpm"

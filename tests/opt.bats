@@ -12,6 +12,7 @@ setup() {
   # Mai toccare /etc, /opt/vps/sites ecc. veri: tutto nel tmp del test.
   export SUDOERS_D="$BATS_TEST_TMPDIR/sudoers.d" CRON_D="$BATS_TEST_TMPDIR/cron.d"
   export SITES_DIR="$BATS_TEST_TMPDIR/sites" SITES_BACKUPS="$BATS_TEST_TMPDIR/backups/sites" SITES_WWW="$BATS_TEST_TMPDIR/www"
+  export PHP_ETC="$BATS_TEST_TMPDIR/php"
   mkdir -p "$SUDOERS_D" "$CRON_D" "$SITES_WWW"
   make_stub visudo 'exit 0'
   make_stub dpkg 'exit 0'
@@ -231,6 +232,59 @@ _opt_site_pools_env() {
   make_stub php-fpm8.4 'exit 1'
   opt_site_pools
   cmp -s "$PHP_POOL_D/site_a.conf" "$BATS_TEST_TMPDIR/prima"
+}
+
+_opt_php_tz_env() {
+  jq -n '{components:{php:"8.4"}}' >"$VPS_OPT/manifest.json"
+  export PHP_ETC="$BATS_TEST_TMPDIR/php" ZONEINFO_DIR="$BATS_TEST_TMPDIR/zi"
+  mkdir -p "$PHP_ETC/8.4/fpm/conf.d" "$PHP_ETC/8.4/cli/conf.d" "$ZONEINFO_DIR/Europe"
+  touch "$ZONEINFO_DIR/Europe/Rome" "$ZONEINFO_DIR/UTC"
+  make_stub timedatectl 'echo Europe/Rome'
+}
+
+@test "opt_php_timezone: date.timezone uguale al fuso del sistema in fpm e cli, una volta, e ricarica php-fpm" {
+  _opt_php_tz_env
+  make_stub php-fpm8.4 'exit 0'
+  opt_php_timezone
+  grep -qxF 'date.timezone = Europe/Rome' "$PHP_ETC/8.4/fpm/conf.d/91-vps-timezone.ini"
+  grep -qxF 'date.timezone = Europe/Rome' "$PHP_ETC/8.4/cli/conf.d/91-vps-timezone.ini"
+  [ "$(grep -c 'reload php8.4-fpm' "$BATS_TEST_TMPDIR/systemctl.calls")" -eq 1 ]
+  opt_php_timezone
+  [ "$(grep -c 'reload php8.4-fpm' "$BATS_TEST_TMPDIR/systemctl.calls")" -eq 1 ]
+  make_stub timedatectl 'echo UTC'
+  opt_php_timezone
+  grep -qxF 'date.timezone = UTC' "$PHP_ETC/8.4/fpm/conf.d/91-vps-timezone.ini"
+  [ "$(grep -c 'reload php8.4-fpm' "$BATS_TEST_TMPDIR/systemctl.calls")" -eq 2 ]
+}
+
+@test "opt_php_timezone: php-fpm -t fallito rimette i file di prima; fuso strano o senza PHP non fa nulla" {
+  _opt_php_tz_env
+  make_stub php-fpm8.4 'exit 1'
+  opt_php_timezone
+  [ ! -e "$PHP_ETC/8.4/fpm/conf.d/91-vps-timezone.ini" ]
+  [ ! -e "$PHP_ETC/8.4/cli/conf.d/91-vps-timezone.ini" ]
+  printf 'date.timezone = UTC\n' >"$PHP_ETC/8.4/fpm/conf.d/91-vps-timezone.ini"
+  opt_php_timezone
+  grep -qxF 'date.timezone = UTC' "$PHP_ETC/8.4/fpm/conf.d/91-vps-timezone.ini"
+  [ ! -e "$PHP_ETC/8.4/cli/conf.d/91-vps-timezone.ini" ]
+  rm -f "$PHP_ETC/8.4/fpm/conf.d/91-vps-timezone.ini"
+  make_stub php-fpm8.4 'exit 0'
+  make_stub timedatectl 'echo ../etc/passwd'
+  opt_php_timezone
+  [ ! -e "$PHP_ETC/8.4/fpm/conf.d/91-vps-timezone.ini" ]
+  make_stub timedatectl 'echo Europe/Rome'
+  jq -n '{components:{}}' >"$VPS_OPT/manifest.json"
+  opt_php_timezone
+  [ ! -e "$PHP_ETC/8.4/fpm/conf.d/91-vps-timezone.ini" ]
+  [ ! -e "$BATS_TEST_TMPDIR/systemctl.calls" ] || ! grep -q reload "$BATS_TEST_TMPDIR/systemctl.calls"
+}
+
+@test "php_tz_write con il fuso della procedura guidata; il passo PHP e opt_system_files lo usano" {
+  _opt_php_tz_env
+  php_tz_write 8.4 UTC
+  grep -qxF 'date.timezone = UTC' "$PHP_ETC/8.4/cli/conf.d/91-vps-timezone.ini"
+  grep -qF 'php_tz_write "$PHP_VERSION"' "$REPO_ROOT/steps/50-php.sh"
+  grep -qx '  opt_php_timezone' "$REPO_ROOT/lib/opt.sh"
 }
 
 @test "aggiornamenti automatici: anche nginx.org, aggiornati da --tools-only solo se la configurazione c'è già" {

@@ -90,6 +90,71 @@ opt_site_pools() {
   rm -rf "$bak"
 }
 
+# php_tz_write VER TZ — scrive date.timezone = TZ in 91-vps-timezone.ini, per fpm e per
+# cli. Un file già uguale non si tocca; PHP_TZ_CHANGED=1 se almeno uno è cambiato.
+# Senza date.timezone PHP 8.2-8.4.29-1 usava UTC, dalla 8.4.29-2 di Sury il fuso del
+# sistema: scritto qui non dipende più dai pacchetti.
+php_tz_write() {
+  local ver="$1" tz="$2" sapi d want
+  PHP_TZ_CHANGED=0
+  want="$(printf '; vps-installer: fuso orario di PHP, uguale a quello del sistema\ndate.timezone = %s' "$tz")"
+  for sapi in fpm cli; do
+    d="${PHP_ETC:-/etc/php}/$ver/$sapi/conf.d"
+    [[ -d "$d" ]] || continue
+    [[ -f "$d/91-vps-timezone.ini" && "$(cat "$d/91-vps-timezone.ini")" == "$want" ]] && continue
+    printf '%s\n' "$want" >"$d/91-vps-timezone.ini"
+    chmod 644 "$d/91-vps-timezone.ini"
+    PHP_TZ_CHANGED=1
+  done
+}
+
+# system_timezone — il fuso del sistema (es. Europe/Rome).
+system_timezone() {
+  local tz
+  tz="$(timedatectl show -p Timezone --value 2>/dev/null)"
+  if [[ -z "$tz" ]]; then
+    tz="$(readlink -f /etc/localtime 2>/dev/null)"
+    tz="${tz#*/zoneinfo/}"
+  fi
+  printf '%s' "$tz"
+}
+
+# opt_php_timezone — sulle VPS già installate (fino alla 1.13.2) PHP non ha date.timezone:
+# lo si scrive uguale al fuso del sistema, si verifica con php-fpm -t e si ricarica. Se
+# qualcosa non va tornano i file di prima e --tools-only prosegue.
+opt_php_timezone() {
+  local ver tz sapi d bak
+  ver="$(jq -r '.components.php // empty' "$(manifest_path)")"
+  [[ -n "$ver" ]] || return 0
+  tz="$(system_timezone)"
+  if ! valid_timezone "$tz"; then
+    log "ATTENZIONE: fuso orario del sistema non riconosciuto ($tz): date.timezone di PHP non impostato"
+    return 0
+  fi
+  bak="$(mktemp -d)"
+  for sapi in fpm cli; do
+    d="${PHP_ETC:-/etc/php}/$ver/$sapi/conf.d"
+    [[ -f "$d/91-vps-timezone.ini" ]] && cp -p "$d/91-vps-timezone.ini" "$bak/$sapi"
+  done
+  php_tz_write "$ver" "$tz"
+  if ((PHP_TZ_CHANGED)); then
+    if "php-fpm$ver" -t >>"$VPS_LOG" 2>&1 && systemctl reload "php$ver-fpm" >>"$VPS_LOG" 2>&1; then
+      log "PHP: date.timezone = $tz"
+    else
+      for sapi in fpm cli; do
+        d="${PHP_ETC:-/etc/php}/$ver/$sapi/conf.d"
+        if [[ -f "$bak/$sapi" ]]; then
+          cp -p "$bak/$sapi" "$d/91-vps-timezone.ini"
+        else
+          rm -f "$d/91-vps-timezone.ini"
+        fi
+      done
+      log "ATTENZIONE: date.timezone di PHP non impostato (php-fpm -t o reload falliti), lasciato com'era"
+    fi
+  fi
+  rm -rf "$bak"
+}
+
 # opt_panel_vhost — le installazioni precedenti alla 1.6.0 hanno il vhost del
 # pannello senza fastcgi_read_timeout: le operazioni sui file (fino a 120 s)
 # verrebbero tagliate dal default di nginx (60 s). Si aggiunge la riga
@@ -213,6 +278,7 @@ opt_system_files() {
   opt_sites_acl
   opt_panel_pool
   opt_site_pools
+  opt_php_timezone
   opt_panel_vhost
   opt_pma_snippet
   opt_logrotate || log "ATTENZIONE: rotazione dei log di sistema e del pannello non configurata"
